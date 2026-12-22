@@ -130,6 +130,9 @@ html,body,#gl,canvas,button,.btn,.ctrl,.joy,.knob,#hud,.half,.acts,.abtn,.buildB
 .panel{touch-action:pan-y;-webkit-overflow-scrolling:touch;overscroll-behavior:contain}
 .panel button,.panel .pick,.panel .seg button{touch-action:manipulation}
 input,textarea,select{font-size:max(16px,30px)!important;touch-action:manipulation;-webkit-user-select:text;user-select:text}
+.netPill{position:absolute;left:6px;top:46px;z-index:12;pointer-events:none;font-weight:900;font-size:12px;padding:2px 9px;border-radius:12px;background:rgba(255,255,255,.92);border:2px solid #66bb6a;color:#1b5e20;box-shadow:0 2px 4px rgba(0,0,0,.2)}
+.netPill.sync{border-color:#ffb300;color:#e65100}
+body.portrait.split .netPill{top:calc(50% + 44px)}
 </style>
 </head>
 <body class="portrait single">
@@ -147,6 +150,7 @@ input,textarea,select{font-size:max(16px,30px)!important;touch-action:manipulati
     </div>
   </div>
   <div id="roomTag" class="chip hidden"></div>
+  <div id="netPill" class="netPill hidden"></div>
   <div id="topBtns"><button id="sndBtn">🔊</button><button id="menuBtn">🏠</button></div>
   <button id="flipBtn" class="hidden">🔄 หมุนจอ P2</button>
   <div class="splitLine"></div>
@@ -1074,7 +1078,7 @@ const SB_KEY = "sb_publishable_rz5UJIdh7vr_IALCYRppHQ_Bpcrj27j";
 const NET = {
   ws: null, code: null, clientId: 'c' + Math.random().toString(36).slice(2, 10), isHost: false, hostId: null, joined: false,
   ref: 0, joinRef: null, hb: null, roster: [], status: 'off', retry: 0, wantOpen: false, inputs: {}, snapAcc: 0, inpAcc: 0,
-  raceNo: 0, lastSnap: 0, onJoined: null, helloTimer: null, lobbyTimer: null,
+  raceNo: 0, lastSnap: 0, lastRx: 0, wd: null, startInfo: null, actSeq: 0, lastAct: {}, hsAcc: 0, pillT: 0, everJoined: false, onJoined: null, helloTimer: null, lobbyTimer: null,
 };
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 function genCode() { let s = ''; for (let i = 0; i < 4; i++) s += CODE_CHARS[Math.floor(Math.random() * CODE_CHARS.length)]; return s; }
@@ -1090,22 +1094,43 @@ function netConnect(cb) {
   ws.onopen = () => {
     NET.retry = 0;
     clearInterval(NET.hb);
-    NET.hb = setInterval(() => { if (ws.readyState === 1) ws.send(JSON.stringify({ topic: 'phoenix', event: 'heartbeat', payload: {}, ref: String(++NET.ref) })); }, 25000);
+    NET.hb = setInterval(() => { if (ws.readyState === 1) ws.send(JSON.stringify({ topic: 'phoenix', event: 'heartbeat', payload: {}, ref: String(++NET.ref) })); }, 15000);
+    NET.lastRx = Date.now(); startWatchdog();
     netJoinChannel(cb);
   };
-  ws.onmessage = (ev) => { let m; try { m = JSON.parse(ev.data); } catch (e) { return; } onNetRaw(m); };
+  ws.onmessage = (ev) => { NET.lastRx = Date.now(); let m; try { m = JSON.parse(ev.data); } catch (e) { return; } onNetRaw(m); };
   ws.onclose = () => {
+    if (NET.ws !== ws) return;
     clearInterval(NET.hb); NET.joined = false;
     if (!NET.wantOpen) return;
     netStatus('bad');
     NET.retry++;
-    if (NET.retry < 10) setTimeout(() => { if (NET.wantOpen) netConnect(null); }, Math.min(5000, 800 * NET.retry));
+    setTimeout(() => { if (NET.wantOpen) netConnect(null); }, Math.min(4000, 600 * NET.retry));
   };
   ws.onerror = () => {};
 }
+function startWatchdog() {
+  if (NET.wd) return;
+  NET.wd = setInterval(() => {
+    if (!NET.wantOpen) return;
+    const ws = NET.ws;
+    if (!ws || ws.readyState > 1) { if (!ws || ws.readyState === 3) netConnect(null); return; }
+    if (ws.readyState === 1 && Date.now() - NET.lastRx > 32000) { try { ws.close(); } catch (e) {} return; }
+    if (ws.readyState === 1 && !NET.joined && NET.joinSentAt && Date.now() - NET.joinSentAt > 8000) netJoinChannel(null);
+  }, 3000);
+}
+function netEnsureConnected() {
+  if (!NET.wantOpen || !NET.code) return;
+  const ws = NET.ws;
+  if (!ws || ws.readyState > 1) { netConnect(null); return; }
+  if (ws.readyState === 1 && NET.joined) { if (NET.isHost) { hostBroadcastLobby(); if (G.state === 'play' || G.state === 'end') hostSendStart(); } else sendHello(); }
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) netEnsureConnected(); });
+window.addEventListener('pageshow', () => netEnsureConnected());
+window.addEventListener('online', () => netEnsureConnected());
 function netJoinChannel(cb) {
   const ws = NET.ws; if (!ws || ws.readyState !== 1) return;
-  NET.joinRef = String(++NET.ref); NET.onJoined = cb || null;
+  NET.joinRef = String(++NET.ref); NET.onJoined = cb || null; NET.joinSentAt = Date.now();
   ws.send(JSON.stringify({ topic: topic(), event: 'phx_join', payload: { config: { broadcast: { self: false, ack: false }, presence: { key: NET.clientId } } }, ref: NET.joinRef, join_ref: NET.joinRef }));
 }
 function netSend(msg) {
@@ -1121,14 +1146,17 @@ function netClose() {
 }
 function onNetRaw(m) {
   if (m.event === 'phx_reply' && m.ref === NET.joinRef) {
-    if (m.payload && m.payload.status === 'ok') { NET.joined = true; netStatus('ok'); if (NET.onJoined) { const cb = NET.onJoined; NET.onJoined = null; cb(); } else onRejoined(); }
-    else netStatus('bad');
+    if (m.payload && m.payload.status === 'ok') { NET.joined = true; NET.everJoined = true; netStatus('ok'); if (NET.onJoined) { const cb = NET.onJoined; NET.onJoined = null; cb(); } else onRejoined(); }
+    else { netStatus('bad'); setTimeout(() => { if (NET.wantOpen && !NET.joined) netJoinChannel(null); }, 1500); }
     return;
   }
   if (m.event === 'broadcast' && m.payload && m.payload.payload) { onNetMsg(m.payload.payload); return; }
   if (m.event === 'presence_diff' && m.payload && m.payload.leaves) {
     const gone = Object.keys(m.payload.leaves);
-    if (NET.isHost && gone.length) {
+    if (NET.isHost && gone.length && (G.state === 'play' || G.state === 'end')) {
+      // keep mid-game members (slots stay stable); their heroes simply idle until they reconnect
+      for (const r of NET.roster) if (gone.includes(r.clientId)) { const inp = NET.inputs[r.slot]; if (inp) { inp.mx = 0; inp.mz = 0; inp.atk = false; } }
+    } else if (NET.isHost && gone.length) {
       const before = NET.roster.length;
       NET.roster = NET.roster.filter((r) => !gone.includes(r.clientId) || r.clientId === NET.clientId);
       if (NET.roster.length !== before) {
@@ -1154,8 +1182,22 @@ function assignSlots() {
 function hostAddClient(clientId, entries) {
   const existing = NET.roster.filter((r) => r.clientId === clientId);
   if (G.state === 'play' || G.state === 'end') {
-    // allow rejoin of existing members only
-    if (!existing.length) { netSend({ t: 'busy', to: clientId }); return; }
+    // mid-game: re-bind returning members (e.g. after a mobile reconnect with a new socket) — never kick them
+    if (!existing.length) {
+      const devs = entries.slice(0, 2).map((e) => e.dev);
+      const orphans = G.heroes.filter((h) => h.ownerId && h.ownerId !== NET.clientId && !NET.roster.some((r) => r.clientId === h.ownerId) );
+      const match = G.heroes.filter((h) => h.ownerId && h.ownerId !== NET.clientId && devs.includes(h.ownerDev) && entries.some((e) => e.dev === h.ownerDev && e.type === h.type) && !NET.roster.some((r) => r.clientId === h.ownerId && r.slot === h.slot));
+      if (match.length) {
+        for (const h of match) { h.ownerId = clientId; NET.roster.push({ clientId, dev: h.ownerDev, type: h.type, order: h.slot, slot: h.slot }); }
+        hostBroadcastLobby();
+        hostSendStart(clientId);
+        return;
+      }
+      netSend({ t: 'busy', to: clientId }); return;
+    }
+    hostBroadcastLobby();
+    hostSendStart(clientId);
+    return;
   }
   const others = NET.roster.filter((r) => r.clientId !== clientId).length;
   if (!existing.length && others + entries.length > 4) { netSend({ t: 'full', to: clientId }); return; }
@@ -1190,7 +1232,34 @@ function onNetMsg(m) {
     case 'full': $('setupMsg').textContent = '😿 ห้องเต็มแล้ว (สูงสุด 4 คน)'; $('lobbyMsg').textContent = '😿 ห้องเต็มแล้ว (สูงสุด 4 คน)'; leaveToMenu(); break;
     case 'busy': $('setupMsg').textContent = '⏳ ห้องนี้กำลังเล่นอยู่ รอให้จบก่อนนะ'; leaveToMenu(); break;
     case 'start':
-      if (!NET.isHost) { NET.raceNo = m.no; beginOnlineGame(m.roster, m.stage); }
+      if (!NET.isHost) clientHandleStart(m);
+      break;
+    case 'req':
+      if (NET.isHost) { if (!NET.roster.some((r) => r.clientId === m.from)) { hostAddClient(m.from, m.entries || []); } if (G.state === 'play' || G.state === 'end') hostSendStart(m.from); else hostBroadcastLobby(); }
+      break;
+    case 'hero_state':
+      if (NET.isHost) {
+        for (const e of m.list || []) {
+          const r = NET.roster.find((r) => r.clientId === m.from && r.dev === e.dev);
+          if (!r) continue;
+          const h = G.heroes.find((h) => h.slot === r.slot);
+          if (!h || G.state !== 'play') continue;
+          // trust the owner's pose if plausible (within movement speed + latency slack)
+          const d = dist2(h.x, h.z, e.x, e.z);
+          if (d < 6) { h.x = e.x; h.z = e.z; }
+          if (!e.mv) h.rot = e.rot;
+        }
+      } else {
+        for (const e of m.list || []) {
+          const h = G.heroes.find((h) => h.slot === e.slot);
+          if (!h || (h.dev && !h.remote)) continue;
+          h.tx = e.x; h.tz = e.z; h.rot = e.rot; if (h.tx0 === undefined) { h.x = e.x; h.z = e.z; h.tx0 = 1; }
+          if (e.atk) h.swing = Math.max(h.swing, 0.2);
+        }
+      }
+      break;
+    case 'action':
+      if (NET.isHost) hostHandleAction(m);
       break;
     case 'input':
       if (NET.isHost) {
@@ -1217,6 +1286,7 @@ function beginOnlineGame(roster, stage) {
   const local = roster.map((r) => ({ slot: r.slot, type: r.type, dev: r.clientId === NET.clientId ? r.dev : 0 }));
   G.online = true;
   startGame(local, stage);
+  for (const h of G.heroes) { const r = roster.find((r) => r.slot === h.slot); if (r) { h.ownerId = r.clientId; h.ownerDev = r.dev; } }
   remapLocalDevs();
   $('roomTag').textContent = '🌐 ห้อง ' + NET.code; $('roomTag').classList.remove('hidden');
 }
@@ -1233,14 +1303,37 @@ function makeSnap() {
     t: 'snap', st: G.state, ph: G.phase, w: G.wave, tm: r2(G.timer), wood: G.wood, gems: G.gems, k: G.kills, b: G.built, bh: r2(G.baseHp), bm: G.baseMax, res: G.result, sg: G.stage, no: NET.raceNo,
     h: G.heroes.map((h) => [h.slot, h.type, r2(h.x), r2(h.z), r2(h.rot), Math.round(h.hp), h.down ? 1 : 0, r2(h.rev), r2(h.supCd), h.swing > 0 ? 1 : 0, h.kills, h.gathered]),
     m: G.monsters.map((m) => [m.id, m.type, r2(m.x), r2(m.z), r2(m.rot), Math.round(m.hp), m.maxHp]),
-    n: G.nodes.map((n) => n.hp),
+    n: G.nodes.map((n) => n.hp), roster: rosterForNet(),
     d: G.builds.map((b) => [b.id, b.slot, b.type, Math.round(b.hp), b.max, r2(b.rot)]),
     p: G.projs.map((p) => [p.id, p.kind, r2(p.x), r2(p.z), r2(Math.atan2(p.dx, p.dz))]),
     ev: G.events.splice(0),
   };
 }
+function clientHandleStart(m) {
+  if (m.to && m.to !== NET.clientId) return;
+  NET.startInfo = m;
+  if (m.no > NET.raceNo || ((G.state === 'lobby') && m.no >= NET.raceNo && m.no > 0)) {
+    NET.raceNo = m.no;
+    beginOnlineGame(m.roster, m.stage);
+  } else if (m.no === NET.raceNo && (G.state === 'play' || G.state === 'end')) {
+    NET.roster = m.roster; remapLocalDevs();
+  }
+}
+function hostSendStart(to) {
+  if (!NET.isHost || NET.raceNo <= 0) return;
+  const msg = { t: 'start', roster: rosterForNet(), stage: G.stage, no: NET.raceNo, seed: 1234 + G.stage * 77 };
+  if (to) msg.to = to;
+  netSend(msg);
+}
 function applySnap(s) {
-  if (G.state === 'lobby' || G.state === 'menu') return;
+  NET.lastSnap = Date.now();
+  if (G.state === 'menu') return;
+  if (G.state === 'lobby') {
+    if (NET.isHost || !(s.no > 0)) return;
+    // missed the start message: start from the host snapshot itself
+    NET.raceNo = s.no;
+    beginOnlineGame(s.roster || NET.roster, s.sg);
+  }
   if (s.no !== NET.raceNo) { if (s.no > NET.raceNo) { NET.raceNo = s.no; beginOnlineGame(NET.roster, s.sg); } else return; }
   const prevState = G.state;
   G.phase = s.ph; G.wave = s.w; G.timer = s.tm; G.wood = s.wood; G.gems = s.gems; G.kills = s.k; G.built = s.b; G.baseHp = s.bh; G.baseMax = s.bm; G.stage = s.sg;
@@ -1294,11 +1387,49 @@ function clientPredict(dt) {
   }
   for (const m of G.monsters) { m.bob = (m.bob || 0) + dt * 6; m.hit = Math.max(0, (m.hit || 0) - dt); if (m.tx !== undefined) { m.x = lerp(m.x, m.tx, Math.min(1, dt * 10)); m.z = lerp(m.z, m.tz, Math.min(1, dt * 10)); } }
 }
+function localOwnedHeroes() { return G.heroes.filter((h) => h.dev && !h.remote); }
+function sendHeroState() {
+  const list = [];
+  for (const h of localOwnedHeroes()) {
+    const inp = heroInput(h);
+    list.push({ slot: h.slot, dev: h.dev, x: r2(h.x), z: r2(h.z), rot: r2(h.rot), mv: Math.hypot(inp.mx || 0, inp.mz || 0) > 0.08 ? 1 : 0, atk: inp.atk ? 1 : 0 });
+  }
+  if (list.length) netSend({ t: 'hero_state', list });
+}
+function sendAction(dev, kind, bt) {
+  if (!G.online || NET.isHost || G.state !== 'play') return;
+  netSend({ t: 'action', dev, kind, bt: bt || null, seq: ++NET.actSeq });
+}
+function hostHandleAction(m) {
+  const r = NET.roster.find((r) => r.clientId === m.from && r.dev === m.dev);
+  if (!r || G.state !== 'play') return;
+  const key = m.from + ':' + m.dev;
+  if (NET.lastAct[key] === m.seq) return;
+  NET.lastAct[key] = m.seq;
+  const h = G.heroes.find((h) => h.slot === r.slot);
+  if (!h || h.down) return;
+  if (m.kind === 'attack') { if (h.atkCd <= 0.05) { h.atkCd = 0; heroAttack(h); } }
+  // super/build are edge-triggered via the seq counters in the input stream ( resent every 50 ms ) -> no duplicate handling here
+}
+function updateNetPill(dt) {
+  const el = $('netPill'); if (!el) return;
+  if (!G.online || G.state === 'menu') { el.classList.add('hidden'); return; }
+  el.classList.remove('hidden');
+  let ok = NET.joined && NET.ws && NET.ws.readyState === 1;
+  if (ok && !NET.isHost && (G.state === 'play' || G.state === 'end') && Date.now() - NET.lastSnap > 2500) ok = false;
+  el.textContent = ok ? '🟢 ออนไลน์' : '🟡 กำลังซิงก์...';
+  el.className = 'netPill' + (ok ? ' ok' : ' sync');
+}
 function netTick(dt) {
+  updateNetPill(dt);
   if (!G.online) return;
   if (NET.isHost) {
     NET.snapAcc += dt;
     if (NET.snapAcc >= 0.08 && (G.state === 'play' || G.state === 'end')) { NET.snapAcc = 0; if (NET.roster.length > 1) netSend(makeSnap()); else G.events.length = 0; }
+    NET.hsAcc += dt;
+    if (NET.hsAcc >= 0.066 && G.state === 'play' && NET.roster.length > 1) { NET.hsAcc = 0; sendHeroState(); }
+    NET.startAcc = (NET.startAcc || 0) + dt;
+    if (NET.startAcc >= 1.0 && (G.state === 'play' || G.state === 'end')) { NET.startAcc = 0; if (NET.roster.length > 1) hostSendStart(); }
   } else {
     NET.inpAcc += dt;
     if (NET.inpAcc >= 0.05 && (G.state === 'play')) {
@@ -1306,6 +1437,14 @@ function netTick(dt) {
       const list = [];
       for (const h of G.heroes) if (h.dev && !h.remote) { const i = heroInput(h); list.push({ dev: h.dev, mx: r2(i.mx), mz: r2(i.mz), atk: !!i.atk, sup: i.sup, bld: i.bld, bldType: i.bldType }); }
       if (list.length) netSend({ t: 'input', list });
+    }
+    NET.hsAcc += dt;
+    if (NET.hsAcc >= 0.066 && G.state === 'play') { NET.hsAcc = 0; sendHeroState(); }
+    // joiner watchdog: ask host for state if stuck in lobby or snapshots stopped
+    NET.reqAcc = (NET.reqAcc || 0) + dt;
+    if (NET.reqAcc >= 1.0 && NET.joined) {
+      NET.reqAcc = 0;
+      if (G.state === 'lobby' || ((G.state === 'play' || G.state === 'end') && Date.now() - NET.lastSnap > 1500)) netSend({ t: 'req', entries: myEntries() });
     }
   }
 }
@@ -1352,8 +1491,8 @@ function bindBtn(btn) {
     try { btn.setPointerCapture(e.pointerId); } catch (x) {}
     ptrs.set(e.pointerId, { dev, kind: act, el: btn });
     btn.classList.add('pressed');
-    if (act === 'atk') INPUT[dev].atk = true;
-    else if (act === 'sup') INPUT[dev].supSeq++;
+    if (act === 'atk') { INPUT[dev].atk = true; sendAction(dev, 'attack'); }
+    else if (act === 'sup') { INPUT[dev].supSeq++; sendAction(dev, 'super'); }
     else if (act === 'bld') toggleBuildBar(dev);
   });
   const end = (e) => releasePointer(e.pointerId);
@@ -1397,8 +1536,10 @@ window.addEventListener('keydown', (e) => {
   const km = KEYMAP[e.code];
   if (km) { KEYS[km[0]][km[1]] = true; e.preventDefault(); return; }
   if (e.repeat) return;
-  if (e.code === 'KeyG') INPUT[1].supSeq++;
-  if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') INPUT[2].supSeq++;
+  if (e.code === 'KeyF') sendAction(1, 'attack');
+  if (e.code === 'Enter') sendAction(2, 'attack');
+  if (e.code === 'KeyG') { INPUT[1].supSeq++; sendAction(1, 'super'); }
+  if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') { INPUT[2].supSeq++; sendAction(2, 'super'); }
   if (e.code === 'KeyB') toggleBuildBar(1);
   if (e.code === 'KeyM') toggleBuildBar(2);
   if (e.code.startsWith('Arrow') || e.code === 'Space') e.preventDefault();
@@ -1416,7 +1557,7 @@ function fillBuildBar(dev) {
 function toggleBuildBar(dev) { const bar = $('build' + dev); bar.classList.toggle('hidden'); SFX.arrow(); }
 function buildBarsClose() { $('build1').classList.add('hidden'); $('build2').classList.add('hidden'); }
 function requestBuild(dev, type) {
-  INPUT[dev].bldType = type; INPUT[dev].bldSeq++;
+  INPUT[dev].bldType = type; INPUT[dev].bldSeq++; sendAction(dev, 'build', type);
   $('build' + dev).classList.add('hidden');
 }
 function refreshBuildBars() {
