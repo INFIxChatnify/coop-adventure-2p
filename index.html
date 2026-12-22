@@ -332,7 +332,7 @@ const PREP_TIME = 12, BREAK_TIME = 10;
 // ======================= THREE SETUP =======================
 const canvas = $('gl');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
+{ const dpr = window.devicePixelRatio || 1; renderer.setPixelRatio(Math.min(dpr, dpr > 2 ? 1.25 : 1.5)); }
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x8fd8ff);
@@ -1253,7 +1253,7 @@ function onNetMsg(m) {
         for (const e of m.list || []) {
           const h = G.heroes.find((h) => h.slot === e.slot);
           if (!h || (h.dev && !h.remote)) continue;
-          h.tx = e.x; h.tz = e.z; h.rot = e.rot; if (h.tx0 === undefined) { h.x = e.x; h.z = e.z; h.tx0 = 1; }
+          setNetTarget(h, e.x, e.z, e.vx || 0, e.vz || 0, e.rot);
           if (e.atk) h.swing = Math.max(h.swing, 0.2);
         }
       }
@@ -1269,7 +1269,8 @@ function onNetMsg(m) {
         }
       }
       break;
-    case 'snap': if (!NET.isHost) applySnap(m); break;
+    case 'snap': if (!NET.isHost) { NET.pendingFast = m; NET.lastSnap = Date.now(); } break;
+    case 'world': if (!NET.isHost) { NET.pendingWorld = m; NET.lastSnap = Date.now(); } break;
     case 'menu': if (!NET.isHost) { leaveToMenu(true); } break;
   }
 }
@@ -1298,17 +1299,6 @@ function hostStart() {
   netSend({ t: 'start', roster: rosterForNet(), stage: 1, no: NET.raceNo });
 }
 
-function makeSnap() {
-  return {
-    t: 'snap', st: G.state, ph: G.phase, w: G.wave, tm: r2(G.timer), wood: G.wood, gems: G.gems, k: G.kills, b: G.built, bh: r2(G.baseHp), bm: G.baseMax, res: G.result, sg: G.stage, no: NET.raceNo,
-    h: G.heroes.map((h) => [h.slot, h.type, r2(h.x), r2(h.z), r2(h.rot), Math.round(h.hp), h.down ? 1 : 0, r2(h.rev), r2(h.supCd), h.swing > 0 ? 1 : 0, h.kills, h.gathered]),
-    m: G.monsters.map((m) => [m.id, m.type, r2(m.x), r2(m.z), r2(m.rot), Math.round(m.hp), m.maxHp]),
-    n: G.nodes.map((n) => n.hp), roster: rosterForNet(),
-    d: G.builds.map((b) => [b.id, b.slot, b.type, Math.round(b.hp), b.max, r2(b.rot)]),
-    p: G.projs.map((p) => [p.id, p.kind, r2(p.x), r2(p.z), r2(Math.atan2(p.dx, p.dz))]),
-    ev: G.events.splice(0),
-  };
-}
 function clientHandleStart(m) {
   if (m.to && m.to !== NET.clientId) return;
   NET.startInfo = m;
@@ -1325,51 +1315,124 @@ function hostSendStart(to) {
   if (to) msg.to = to;
   netSend(msg);
 }
-function applySnap(s) {
-  NET.lastSnap = Date.now();
+// ---------- compact split snapshots ----------
+// fast tick (~15 Hz): only moving entities, arrays, rounded
+const MON_IDX = { slime: 0, goblin: 1, skel: 2, boss: 3 };
+const MON_KEYS = ['slime', 'goblin', 'skel', 'boss'];
+const PRJ_IDX = { arrow: 0, fire: 1, laser: 2, bolt: 3, bossfire: 4 };
+const PRJ_KEYS = ['arrow', 'fire', 'laser', 'bolt', 'bossfire'];
+const NETDT = 1 / 15;
+function makeFast() {
+  const prev = NET.prevPos || (NET.prevPos = new Map());
+  const vel = (key, x, z) => { const p = prev.get(key); prev.set(key, [x, z]); if (!p) return [0, 0]; return [r2(clamp((x - p[0]) / NETDT, -40, 40)), r2(clamp((z - p[1]) / NETDT, -40, 40))]; };
+  const m = G.monsters.map((mo) => { const v = vel('m' + mo.id, mo.x, mo.z); return [mo.id, r2(mo.x), r2(mo.z), v[0], v[1], Math.round(mo.hp), mo.maxHp, MON_IDX[mo.type], r2(mo.rot || 0)]; });
+  // remote heroes for THIS receiver are included too; the joiner ignores its own slot for position
+  const h = G.heroes.map((he) => { const v = vel('h' + he.slot, he.x, he.z); return [he.slot, r2(he.x), r2(he.z), v[0], v[1], r2(he.rot), Math.round(he.hp), he.down ? 1 : 0, r2(he.rev), he.swing > 0 ? 1 : 0, r2(he.supCd), he.type]; });
+  const p = G.projs.map((pr) => [pr.id, PRJ_IDX[pr.kind] ?? 0, r2(pr.x), r2(pr.z), r2(Math.atan2(pr.dx, pr.dz))]);
+  return { t: 'snap', no: NET.raceNo, m, h, p, ev: G.events.splice(0) };
+}
+function worldKey() {
+  return [G.state, G.phase, G.wave, Math.ceil(G.timer), G.wood, G.gems, G.kills, G.built, Math.round(G.baseHp), G.baseMax, G.result, G.stage,
+    G.nodes.map((n) => n.hp).join(''), G.builds.map((b) => b.id + ':' + b.slot + ':' + b.type + ':' + Math.round(b.hp)).join(','), G.heroes.map((h) => h.kills + '/' + h.gathered).join(',')].join('|');
+}
+function makeWorld() {
+  return { t: 'world', no: NET.raceNo, st: G.state, ph: G.phase, w: G.wave, tm: r2(G.timer), wood: G.wood, gems: G.gems, k: G.kills, b: G.built, bh: r2(G.baseHp), bm: G.baseMax, res: G.result, sg: G.stage,
+    n: G.nodes.map((n) => n.hp), d: G.builds.map((b) => [b.id, b.slot, b.type, Math.round(b.hp), b.max, r2(b.rot)]), hk: G.heroes.map((h) => [h.slot, h.kills, h.gathered]) };
+}
+function applyWorld(s) {
   if (G.state === 'menu') return;
   if (G.state === 'lobby') {
     if (NET.isHost || !(s.no > 0)) return;
-    // missed the start message: start from the host snapshot itself
-    NET.raceNo = s.no;
-    beginOnlineGame(s.roster || NET.roster, s.sg);
+    NET.raceNo = s.no; beginOnlineGame(NET.roster, s.sg);
   }
   if (s.no !== NET.raceNo) { if (s.no > NET.raceNo) { NET.raceNo = s.no; beginOnlineGame(NET.roster, s.sg); } else return; }
   const prevState = G.state;
   G.phase = s.ph; G.wave = s.w; G.timer = s.tm; G.wood = s.wood; G.gems = s.gems; G.kills = s.k; G.built = s.b; G.baseHp = s.bh; G.baseMax = s.bm; G.stage = s.sg;
+  s.n.forEach((hp, i) => { if (G.nodes[i]) G.nodes[i].hp = hp; });
+  // buildings: update in place, reuse objects
   const seen = new Set();
+  for (const a of s.d) {
+    seen.add(a[0]);
+    let b = G.builds.find((b) => b.id === a[0]);
+    if (!b) { const p = slotPos(a[1]); b = { id: a[0], slot: a[1], type: a[2], x: r2(p.x), z: r2(p.z) }; G.builds.push(b); }
+    b.hp = a[3]; b.max = a[4]; b.rot = a[5];
+  }
+  G.builds = G.builds.filter((b) => seen.has(b.id));
+  for (const a of s.hk || []) { const h = G.heroes.find((h) => h.slot === a[0]); if (h) { h.kills = a[1]; h.gathered = a[2]; } }
+  if (s.st === 'end' && prevState !== 'end') { G.state = 'end'; G.result = s.res; if (s.res === 'win') { SFX.win(); confetti(); } else SFX.lose(); setTimeout(() => showEnd(), 1200); }
+}
+function setNetTarget(o, x, z, vx, vz, yaw) {
+  o.netX = x; o.netZ = z; o.netVx = vx || 0; o.netVz = vz || 0; o.netYaw = yaw; o.netAt = performance.now();
+  if (o.netInit === undefined) { o.x = x; o.z = z; if (yaw !== undefined) o.rot = yaw; o.netInit = 1; }
+}
+function applySnap(s) {
+  if (G.state === 'menu') return;
+  if (G.state === 'lobby') {
+    if (NET.isHost || !(s.no > 0)) return;
+    NET.raceNo = s.no; beginOnlineGame(NET.roster, s.sg);
+  }
+  if (s.no !== NET.raceNo) { if (s.no > NET.raceNo) { NET.raceNo = s.no; beginOnlineGame(NET.roster, s.sg); } else return; }
   for (const a of s.h) {
     let h = G.heroes.find((h) => h.slot === a[0]);
-    if (!h) { h = newHero(a[0], a[1], 0); G.heroes.push(h); }
-    h.type = a[1];
+    if (!h) { h = newHero(a[0], a[11], 0); h.remote = true; G.heroes.push(h); }
+    h.type = a[11];
     const local = h.dev && !h.remote;
-    if (local) { // reconcile prediction softly
-      const dx = a[2] - h.x, dz = a[3] - h.z; const dd = Math.hypot(dx, dz);
-      if (dd > 2.5) { h.x = a[2]; h.z = a[3]; } else { h.x += dx * 0.25; h.z += dz * 0.25; }
-    } else { h.tx = a[2]; h.tz = a[3]; h.trot = a[4]; if (h.tx0 === undefined) { h.x = a[2]; h.z = a[3]; h.tx0 = 1; } }
-    if (!local) h.rot = a[4];
+    if (local) {
+      // own hero: 100% local prediction. Only rescue if wildly off (e.g. host respawn/teleport)
+      const dd = Math.hypot(a[1] - h.x, a[2] - h.z);
+      if (dd > 6 && !h.down) { h.x = a[1]; h.z = a[2]; }
+    } else {
+      setNetTarget(h, a[1], a[2], a[3], a[4], a[5]);
+    }
     const wasDown = h.down;
-    h.hp = a[5]; h.down = !!a[6]; h.rev = a[7]; h.supCd = a[8]; if (a[9]) h.swing = 0.25; h.kills = a[10]; h.gathered = a[11];
+    h.hp = a[6]; h.down = !!a[7]; h.rev = a[8]; if (a[9]) h.swing = 0.25; h.supCd = a[10];
     if (h.down && !wasDown) SFX.down();
-    seen.add(h.slot);
   }
   const mseen = new Set();
   for (const a of s.m) {
     mseen.add(a[0]);
+    const type = MON_KEYS[a[7]] || 'slime';
     let m = G.monsters.find((m) => m.id === a[0]);
-    if (!m) { m = { id: a[0], type: a[1], x: a[2], z: a[3], bob: Math.random() * 6, hit: 0 }; G.monsters.push(m); }
-    m.type = a[1]; m.tx = a[2]; m.tz = a[3]; m.rot = a[4]; if (a[5] < m.hp) m.hit = 0.15; m.hp = a[5]; m.maxHp = a[6];
+    if (!m) { m = { id: a[0], type, x: a[1], z: a[2], bob: Math.random() * 6, hit: 0 }; G.monsters.push(m); }
+    m.type = type;
+    setNetTarget(m, a[1], a[2], a[3], a[4], a[8]);
+    if (a[5] < m.hp) m.hit = 0.15; m.hp = a[5]; m.maxHp = a[6];
   }
   G.monsters = G.monsters.filter((m) => mseen.has(m.id));
-  s.n.forEach((hp, i) => { if (G.nodes[i]) G.nodes[i].hp = hp; });
-  G.builds = s.d.map((a) => ({ id: a[0], slot: a[1], type: a[2], hp: a[3], max: a[4], rot: a[5], x: slotPos(a[1]).x, z: slotPos(a[1]).z }));
-  G.projs = s.p.map((a) => ({ id: a[0], kind: a[1], x: a[2], z: a[3], dx: Math.sin(a[4]), dz: Math.cos(a[4]) }));
+  const pseen = new Set();
+  for (const a of s.p) {
+    pseen.add(a[0]);
+    let pr = G.projs.find((pr) => pr.id === a[0]);
+    const ang = a[4];
+    if (!pr) { pr = { id: a[0], kind: PRJ_KEYS[a[1]] || 'arrow', x: a[2], z: a[3] }; G.projs.push(pr); }
+    pr.kind = PRJ_KEYS[a[1]] || 'arrow'; pr.dx = Math.sin(ang); pr.dz = Math.cos(ang);
+    const spd = pr.kind === 'arrow' ? 25 : pr.kind === 'fire' ? 17 : pr.kind === 'laser' ? 30 : pr.kind === 'bossfire' ? 9 : 22;
+    setNetTarget(pr, a[2], a[3], pr.dx * spd, pr.dz * spd, ang);
+  }
+  G.projs = G.projs.filter((pr) => pseen.has(pr.id));
   for (const e of s.ev || []) { playEv(e); if (e[0] === 'wave') { if (e[1] === 4) banner('👑 WAVE 4 — บอสมังกรยักษ์!', 'ช่วยกันสู้บอส! GIANT BOSS', 3.5); else banner('🌊 WAVE ' + e[1] + '!', '', 3); SFX.wave(); } }
-  if (s.st === 'end' && prevState !== 'end') { G.state = 'end'; G.result = s.res; if (s.res === 'win') { SFX.win(); confetti(); } else SFX.lose(); setTimeout(() => showEnd(), 1200); }
-  if (s.st === 'play' && prevState === 'end') { /* host restarted via start msg */ }
+}
+function flushNetPending() {
+  if (NET.isHost) return;
+  if (NET.pendingWorld) { const w = NET.pendingWorld; NET.pendingWorld = null; applyWorld(w); }
+  if (NET.pendingFast) { const f = NET.pendingFast; NET.pendingFast = null; applySnap(f); }
+}
+function smoothNet(o, dt, lambda) {
+  if (o.netX === undefined) return 0;
+  const age = Math.min(0.12, (performance.now() - o.netAt) / 1000);
+  const tx = o.netX + o.netVx * age, tz = o.netZ + o.netVz * age;
+  const dx = tx - o.x, dz = tz - o.z, err = Math.hypot(dx, dz);
+  const px = o.x, pz = o.z;
+  if (err > 5) { o.x = tx; o.z = tz; }
+  else { const k = 1 - Math.exp(-lambda * dt); o.x += dx * k; o.z += dz * k; }
+  if (o.netYaw !== undefined && o.netYaw !== null) {
+    let d = o.netYaw - (o.rot || 0); while (d > Math.PI) d -= Math.PI * 2; while (d < -Math.PI) d += Math.PI * 2;
+    o.rot = (o.rot || 0) + d * (1 - Math.exp(-12 * dt));
+  }
+  return Math.hypot(o.x - px, o.z - pz) / Math.max(dt, 1e-3);
 }
 function clientPredict(dt) {
-  // local heroes move immediately on client
+  flushNetPending();
   for (const h of G.heroes) {
     h.swing = Math.max(0, h.swing - dt);
     if (h.dev && !h.remote) {
@@ -1379,20 +1442,22 @@ function clientPredict(dt) {
       if (l > 0.08) { h.x += mx * 6.2 * dt; h.z += mz * 6.2 * dt; h.rot = Math.atan2(mx, mz); h.walk += dt * 12; } else h.walk *= 0.8;
       solidResolve(h, 0.45);
       if (inp.atk) h.swing = Math.max(h.swing, 0.15);
-    } else if (h.tx !== undefined) {
-      const px = h.x, pz = h.z;
-      h.x = lerp(h.x, h.tx, Math.min(1, dt * 10)); h.z = lerp(h.z, h.tz, Math.min(1, dt * 10));
-      h.walk += Math.hypot(h.x - px, h.z - pz) * 2;
+    } else {
+      const spd = smoothNet(h, dt, 11);
+      h.visSpd = lerp(h.visSpd || 0, spd, Math.min(1, dt * 8));
+      h.walk += dt * Math.min(12, h.visSpd * 2);
     }
   }
-  for (const m of G.monsters) { m.bob = (m.bob || 0) + dt * 6; m.hit = Math.max(0, (m.hit || 0) - dt); if (m.tx !== undefined) { m.x = lerp(m.x, m.tx, Math.min(1, dt * 10)); m.z = lerp(m.z, m.tz, Math.min(1, dt * 10)); } }
+  for (const m of G.monsters) { m.bob = (m.bob || 0) + dt * 6; m.hit = Math.max(0, (m.hit || 0) - dt); smoothNet(m, dt, 12); }
+  for (const pr of G.projs) { smoothNet(pr, dt, 18); }
 }
 function localOwnedHeroes() { return G.heroes.filter((h) => h.dev && !h.remote); }
 function sendHeroState() {
   const list = [];
   for (const h of localOwnedHeroes()) {
     const inp = heroInput(h);
-    list.push({ slot: h.slot, dev: h.dev, x: r2(h.x), z: r2(h.z), rot: r2(h.rot), mv: Math.hypot(inp.mx || 0, inp.mz || 0) > 0.08 ? 1 : 0, atk: inp.atk ? 1 : 0 });
+    const l = Math.min(1, Math.hypot(inp.mx || 0, inp.mz || 0));
+    list.push({ slot: h.slot, dev: h.dev, x: r2(h.x), z: r2(h.z), vx: h.down ? 0 : r2((inp.mx || 0) * 6.2 * (l > 1 ? 1 / l : 1) * (l > 0.08 ? 1 : 0)), vz: h.down ? 0 : r2((inp.mz || 0) * 6.2 * (l > 0.08 ? 1 : 0)), rot: r2(h.rot), mv: l > 0.08 ? 1 : 0, atk: inp.atk ? 1 : 0 });
   }
   if (list.length) netSend({ t: 'hero_state', list });
 }
@@ -1417,19 +1482,26 @@ function updateNetPill(dt) {
   el.classList.remove('hidden');
   let ok = NET.joined && NET.ws && NET.ws.readyState === 1;
   if (ok && !NET.isHost && (G.state === 'play' || G.state === 'end') && Date.now() - NET.lastSnap > 2500) ok = false;
-  el.textContent = ok ? '🟢 ออนไลน์' : '🟡 กำลังซิงก์...';
-  el.className = 'netPill' + (ok ? ' ok' : ' sync');
+  const txt = ok ? '🟢 ออนไลน์' : '🟡 กำลังซิงก์...';
+  if (el.textContent !== txt) { el.textContent = txt; el.className = 'netPill' + (ok ? ' ok' : ' sync'); }
 }
 function netTick(dt) {
   updateNetPill(dt);
   if (!G.online) return;
   if (NET.isHost) {
     NET.snapAcc += dt;
-    if (NET.snapAcc >= 0.08 && (G.state === 'play' || G.state === 'end')) { NET.snapAcc = 0; if (NET.roster.length > 1) netSend(makeSnap()); else G.events.length = 0; }
+    if (NET.snapAcc >= NETDT && (G.state === 'play' || G.state === 'end')) {
+      NET.snapAcc = 0;
+      if (NET.roster.length > 1) {
+        netSend(makeFast());
+        const key = worldKey(); NET.worldAcc = (NET.worldAcc || 0) + NETDT;
+        if (key !== NET.lastWorldKey || NET.worldAcc >= 0.75) { NET.lastWorldKey = key; NET.worldAcc = 0; netSend(makeWorld()); }
+      } else G.events.length = 0;
+    }
     NET.hsAcc += dt;
     if (NET.hsAcc >= 0.066 && G.state === 'play' && NET.roster.length > 1) { NET.hsAcc = 0; sendHeroState(); }
     NET.startAcc = (NET.startAcc || 0) + dt;
-    if (NET.startAcc >= 1.0 && (G.state === 'play' || G.state === 'end')) { NET.startAcc = 0; if (NET.roster.length > 1) hostSendStart(); }
+    if (NET.startAcc >= 2.0 && (G.state === 'play' || G.state === 'end')) { NET.startAcc = 0; if (NET.roster.length > 1) hostSendStart(); }
   } else {
     NET.inpAcc += dt;
     if (NET.inpAcc >= 0.05 && (G.state === 'play')) {
@@ -1561,7 +1633,7 @@ function requestBuild(dev, type) {
   $('build' + dev).classList.add('hidden');
 }
 function refreshBuildBars() {
-  for (const d of [1, 2]) { $('build' + d).querySelectorAll('button').forEach((b) => { const t = BTYPES[b.dataset.bt]; b.classList.toggle('cant', G.wood < t.wood || G.gems < t.gem); }); }
+  for (const d of [1, 2]) { $('build' + d).querySelectorAll('button').forEach((b) => { const t = BTYPES[b.dataset.bt]; const c = G.wood < t.wood || G.gems < t.gem; if (b.userCant !== c) { b.userCant = c; b.classList.toggle('cant', c); } }); }
 }
 
 // ======================= UI / MENUS =======================
@@ -1727,8 +1799,6 @@ function syncMeshes() {
     if (mo.type === 'slime') m.scale.y = 1 + Math.sin(mo.bob || 0) * 0.12;
     if (mo.type === 'boss') { const wl = m.userData.wingL, wr = m.userData.wingR; if (wl) wl.rotation.z = Math.sin((mo.bob || 0) * 0.7) * 0.4; if (wr) wr.rotation.z = -Math.sin((mo.bob || 0) * 0.7) * 0.4; m.position.y = Math.sin((mo.bob || 0) * 0.5) * 0.3 + 0.3; }
     const hit = mo.hit > 0;
-    m.traverse((o) => { if (o.isMesh && o.material && o.material.emissive && o.userData.baseE === undefined) o.userData.baseE = o.material.emissive.getHex(); });
-    m.traverse((o) => { if (o.isMesh && o.material && o.material.emissive && o.userData.baseE !== undefined) o.material = o.material; });
     m.scale.x = m.scale.z = hit ? 1.12 : 1;
   }
   for (const [k, m] of monMeshes) if (!ms.has(k)) { scene.remove(m); monMeshes.delete(k); }
@@ -1823,36 +1893,43 @@ function renderViews() {
 
 // ======================= HUD =======================
 let hudT = 0;
+const HUDC = {};
+function hudText(el, v) { if (HUDC['t' + el] !== v) { HUDC['t' + el] = v; $(el).textContent = v; } }
+function hudWidth(el, v) { const w = v + '%'; if (HUDC['w' + el] !== w) { HUDC['w' + el] = w; $(el).style.width = w; } }
+function hudStyle(el, prop, v) { const k = 's' + el + prop; if (HUDC[k] !== v) { HUDC[k] = v; $(el).style[prop] = v; } }
+function hudClass(el, cls, on) { const k = 'c' + el + cls; if (HUDC[k] !== on) { HUDC[k] = on; $(el).classList.toggle(cls, on); } }
+function hudElText(el, key, v) { if (HUDC[key] !== v) { HUDC[key] = v; el.textContent = v; } }
+function hudElClass(el, key, cls, on) { if (HUDC[key] !== on) { HUDC[key] = on; el.classList.toggle(cls, on); } }
 function updateHud(dt) {
   hudT += dt;
   if (bannerT > 0) { bannerT -= dt; if (bannerT <= 0) $('banner').classList.remove('show'); }
   const bf = clamp(G.baseHp / G.baseMax, 0, 1);
-  $('baseFill').style.width = (bf * 100) + '%';
-  $('baseFill').style.background = bf > 0.5 ? 'linear-gradient(180deg,#7dffb0,#1fb85a)' : bf > 0.25 ? 'linear-gradient(180deg,#ffe082,#ff9800)' : 'linear-gradient(180deg,#ff8a80,#d50000)';
-  $('baseTxt').textContent = '🏰 คริสตัลฐาน ' + Math.ceil(bf * 100) + '%';
+  hudWidth('baseFill', Math.round(bf * 1000) / 10);
+  hudStyle('baseFill', 'background', bf > 0.5 ? 'linear-gradient(180deg,#7dffb0,#1fb85a)' : bf > 0.25 ? 'linear-gradient(180deg,#ffe082,#ff9800)' : 'linear-gradient(180deg,#ff8a80,#d50000)');
+  hudText('baseTxt', '🏰 คริสตัลฐาน ' + Math.ceil(bf * 100) + '%');
   const boss = G.monsters.find((m) => m.type === 'boss');
-  $('bossWrap').classList.toggle('hidden', !boss);
-  if (boss) { $('bossFill').style.width = (boss.hp / boss.maxHp * 100) + '%'; $('bossTxt').textContent = '👑 บอสมังกรยักษ์ ' + Math.ceil(boss.hp / boss.maxHp * 100) + '%'; }
+  hudClass('bossWrap', 'hidden', !boss);
+  if (boss) { hudWidth('bossFill', Math.round(boss.hp / boss.maxHp * 1000) / 10); hudText('bossTxt', '👑 บอสมังกรยักษ์ ' + Math.ceil(boss.hp / boss.maxHp * 100) + '%'); }
   let wc;
   if (G.phase === 'prep') wc = '⏳ เตรียมตัว ' + Math.ceil(G.timer) + ' วิ';
   else if (G.phase === 'break') wc = '😌 พัก ' + Math.ceil(G.timer) + ' วิ · ต่อไป WAVE ' + (G.wave + 1);
   else wc = '🌊 WAVE ' + G.wave + '/4 · 👾 ' + (G.monsters.length + G.spawnQueue.length);
-  $('waveChip').textContent = wc;
-  $('woodChip').textContent = '🪵 ' + G.wood;
-  $('gemChip').textContent = '💎 ' + G.gems;
-  $('killChip').textContent = '👾 ' + G.kills;
+  hudText('waveChip', wc);
+  hudText('woodChip', '🪵 ' + G.wood);
+  hudText('gemChip', '💎 ' + G.gems);
+  hudText('killChip', '👾 ' + G.kills);
   for (const d of [1, 2]) {
     const h = G.heroes.find((x) => x.dev === d && !x.remote);
     if (!h) continue;
-    $('hp' + d + 'Fill').style.width = (h.hp / h.maxHp * 100) + '%';
-    $('hp' + d + 'Txt').textContent = '❤️ ' + Math.ceil(h.hp);
+    hudWidth('hp' + d + 'Fill', Math.round(h.hp / h.maxHp * 1000) / 10);
+    hudText('hp' + d + 'Txt', '❤️ ' + Math.ceil(h.hp));
     const sup = $('half' + d).querySelector('.abtn.sup .cd');
-    sup.classList.toggle('hidden', !(h.supCd > 0)); sup.textContent = Math.ceil(h.supCd);
+    hudElClass(sup, 'suph' + d, 'hidden', !(h.supCd > 0)); hudElText(sup, 'supt' + d, String(Math.ceil(h.supCd)));
     const dm = $('down' + d);
-    if (h.down) { dm.classList.remove('hidden'); dm.textContent = '💔 รอเพื่อนมาช่วย! ' + Math.round(h.rev * 100) + '%'; }
+    if (h.down) { hudElClass(dm, 'dmh' + d, 'hidden', false); hudElText(dm, 'dmt' + d, '💔 รอเพื่อนมาช่วย! ' + Math.round(h.rev * 100) + '%'); }
     else {
       const dd = G.heroes.find((o) => o !== h && o.down && dist2(o.x, o.z, h.x, h.z) < 2.8);
-      if (dd) { dm.classList.remove('hidden'); dm.textContent = '❤️ กำลังช่วย P' + dd.slot + '! ' + Math.round(dd.rev * 100) + '%'; } else dm.classList.add('hidden');
+      if (dd) { hudElClass(dm, 'dmh' + d, 'hidden', false); hudElText(dm, 'dmt' + d, '❤️ กำลังช่วย P' + dd.slot + '! ' + Math.round(dd.rev * 100) + '%'); } else hudElClass(dm, 'dmh' + d, 'hidden', true);
     }
   }
   refreshBuildBars();
@@ -1867,6 +1944,7 @@ function loop(now) {
     if (isHost()) simHost(dt);
     else clientPredict(dt);
   } else if (G.state === 'end') { /* idle */ }
+  if (G.online && !NET.isHost && G.state !== 'play') flushNetPending();
   netTick(dt);
   if (G.state === 'play' || G.state === 'end') {
     syncMeshes(); updateFx(dt); updateHud(dt); renderViews();
